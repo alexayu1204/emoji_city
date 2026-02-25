@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Emoji City London</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { overflow: hidden; background: #000; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+  #canvas { display: block; width: 100vw; height: 100vh; }
+  #loading {
+    position: fixed; inset: 0; z-index: 1000;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: linear-gradient(135deg, #0a0a2e 0%, #1a1a4e 50%, #0a0a2e 100%);
+    transition: opacity 0.8s ease;
+  }
+  #loading.hidden { opacity: 0; pointer-events: none; }
+  #loading h1 { font-size: 3rem; margin-bottom: 0.5rem; }
+  #loading p { color: #aaa; font-size: 1.1rem; margin-bottom: 2rem; }
+  #loading .bar-wrap { width: 300px; height: 6px; background: rgba(255,255,255,0.1); border-radius: 3px; overflow: hidden; }
+  #loading .bar { height: 100%; width: 0%; background: linear-gradient(90deg, #4fc3f7, #e040fb); border-radius: 3px; transition: width 0.3s; }
+  #ui { position: fixed; top: 20px; right: 20px; z-index: 9999; display: flex; flex-direction: column; gap: 12px; pointer-events: auto; }
+  .panel {
+    background: rgba(255,255,255,0.12); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255,255,255,0.18); border-radius: 16px; padding: 14px 18px;
+    color: #fff; box-shadow: 0 8px 32px rgba(0,0,0,0.3);
+  }
+  .panel-title { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.1em; color: rgba(255,255,255,0.5); margin-bottom: 8px; }
+  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn { border: 1px solid rgba(255,255,255,0.2); background: rgba(255,255,255,0.08); color: #fff; border-radius: 10px; padding: 6px 14px; cursor: pointer; font-size: 0.85rem; transition: all 0.2s; }
+  .btn:hover { background: rgba(255,255,255,0.18); }
+  .btn.active { background: rgba(255,255,255,0.28); border-color: rgba(255,255,255,0.5); }
+  #info { position: fixed; bottom: 20px; left: 20px; z-index: 9999; pointer-events: none; }
+  #info .panel { font-size: 0.8rem; color: rgba(255,255,255,0.6); }
+  #info .panel span { color: rgba(255,255,255,0.9); }
+</style>
+</head>
+<body>
+<div id="loading"><h1>🏙️</h1><p>Building Emoji London...</p><div class="bar-wrap"><div class="bar" id="load-bar"></div></div></div>
+<canvas id="canvas"></canvas>
+<div id="ui">
+  <div class="panel"><div class="panel-title">Time of Day</div><div class="btn-row">
+    <button class="btn active" data-mode="day" onclick="app.setDayNight('day')">☀️ Day</button>
+    <button class="btn" data-mode="night" onclick="app.setDayNight('night')">🌙 Night</button>
+  </div></div>
+  <div class="panel"><div class="panel-title">Weather</div><div class="btn-row">
+    <button class="btn active" data-weather="sunny" onclick="app.setWeather('sunny')">☀️</button>
+    <button class="btn" data-weather="cloudy" onclick="app.setWeather('cloudy')">☁️</button>
+    <button class="btn" data-weather="rain" onclick="app.setWeather('rain')">🌧️</button>
+    <button class="btn" data-weather="fog" onclick="app.setWeather('fog')">🌫️</button>
+    <button class="btn" data-weather="snow" onclick="app.setWeather('snow')">❄️</button>
+  </div></div>
+</div>
+<div id="info"><div class="panel">Emoji City London &mdash; <span id="fps-counter">60</span> FPS &bull; <span id="tile-counter">0</span> tiles</div></div>
+
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* ================================================================
+   CONFIG
+   ================================================================ */
+const CFG = {
+  mapW: 120, mapH: 80,
+  tileSize: 0.88,
+  facadeTilesPerUnit: 1,
+  roofTiles: 1,
+  groundTiles: 1,
+  maxFacadeInstances: 35000,
+  maxGroundInstances: 12000,
+  maxRoofInstances: 8000,
+  maxWeatherEmojis: 1500,
+  atlasCellPx: 128,
+  atlasGrid: 16,
+};
+
+/* ================================================================
+   SEEDED PRNG
+   ================================================================ */
+function mulberry32(s){return function(){s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+const rng = mulberry32(42);
+function seededRng(seed){return mulberry32(seed);}
+
+/* ================================================================
+   EMOJI ATLAS  – 128px cells, 16x16 grid = 2048x2048
+   ================================================================ */
+class EmojiAtlas {
+  constructor(){
+    this.cell = CFG.atlasCellPx; this.grid = CFG.atlasGrid;
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.canvas.height = this.cell * this.grid;
+    this.ctx = this.canvas.getContext('2d');
+    this.map = new Map(); this.next = 0; this.texture = null;
+  }
+  add(e){
+    if(this.map.has(e)) return this.map.get(e);
+    const i=this.next++, c=i%this.grid, r=Math.floor(i/this.grid);
+    const x=c*this.cell, y=r*this.cell;
+    this.ctx.clearRect(x,y,this.cell,this.cell);
+    this.ctx.font=`${this.cell*0.78}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",serif`;
+    this.ctx.textAlign='center'; this.ctx.textBaseline='middle';
+    this.ctx.fillText(e,x+this.cell/2,y+this.cell/2+2);
+    const entry={u:c/this.grid, v:1-(r+1)/this.grid, su:1/this.grid, sv:1/this.grid};
+    this.map.set(e,entry); return entry;
+  }
+  addAll(arr){for(const e of arr) this.add(e);}
+  uv(e){return this.map.get(e);}
+  build(){
+    this.texture=new THREE.CanvasTexture(this.canvas);
+    this.texture.minFilter=THREE.LinearMipmapLinearFilter;
+    this.texture.magFilter=THREE.LinearFilter;
+    this.texture.colorSpace=THREE.SRGBColorSpace;
+    this.texture.needsUpdate=true;
+    return this.texture;
+  }
+}
+
+/* ================================================================
+   EMOJI RULE ENGINE – semantic zone → emoji pool
+   ================================================================ */
+class EmojiRuleEngine {
+  constructor(){
+    this.zones={
+      westminster:  {pool:['👑','🔔','🏛️','🇬🇧','⏰','🎩','💂','🏰','🦁'],c:[0.85,0.75,0.3]},
+      chinatown:    {pool:['🏮','🧧','🐉','🎎','🔴','🥡','🧨','🎏','🀄'],c:[0.9,0.15,0.1]},
+      city:         {pool:['🏢','💷','📊','💰','🏦','📈','💼','🗂️','💹'],c:[0.5,0.5,0.55]},
+      tower:        {pool:['🏰','🌉','⚓','🗼','⛵','🔱','🛡️','⚔️'],c:[0.6,0.45,0.3]},
+      southbank:    {pool:['🎭','🎨','🎬','🎪','🎶','🎸','🎵','🎤'],c:[0.7,0.4,0.6]},
+      coventgarden: {pool:['🎭','🛍️','🎪','💐','🎻','🧁','☕','🎀'],c:[0.8,0.5,0.4]},
+      thames:       {pool:['🌊','💧','🐟','🚢','💙','🔵','🐳','⛴️','🦈'],c:[0.2,0.4,0.85]},
+      park:         {pool:['🌳','🌲','🍃','🌿','🌸','🌼','🦆','🐿️','🌺','🍀','🦢'],c:[0.2,0.7,0.2]},
+      road:         {pool:['🚗','🚕','🚌','🚙','🏍️','🚶','🚲','🚎','🛵'],c:[0.45,0.45,0.45]},
+      ground:       {pool:['🏠','🏡','🏘️','🏗️','🧱','🪟','🚪','🪴','🏚️'],c:[0.55,0.5,0.45]},
+    };
+    this.weatherEmojis={
+      rain:['🌧️','💧','☔','🌂','💦'],
+      snow:['❄️','🌨️','⛄','🎿','🧊'],
+      stars:['⭐','🌟','✨','💫','🌙'],
+      sun:['☀️','🌤️','⛅'],
+    };
+    this.landmarkEmojis=['🕐','🕛','🕒','🕕','🔔','⏰','👑','🏛️','🎡','🔵','⚪','🌉','🏰','⛓️','💂','⛪','🔺','💎','🗼'];
+  }
+  pick(zone,r){const p=this.zones[zone]||this.zones.ground;return p.pool[Math.floor(r()*p.pool.length)];}
+  all(){
+    const s=new Set();
+    for(const z of Object.values(this.zones)) for(const e of z.pool) s.add(e);
+    for(const a of Object.values(this.weatherEmojis)) for(const e of a) s.add(e);
+    for(const e of this.landmarkEmojis) s.add(e);
+    return[...s];
+  }
+}
+
+/* ================================================================
+   MAP COMPILER – real London geography → grid
+   ================================================================ */
+class MapCompiler {
+  constructor(W,H){this.W=W;this.H=H;this.grid=new Array(W*H);}
+  pip(x,y,poly){
+    let ins=false;
+    for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+      const xi=poly[i][0],yi=poly[i][1],xj=poly[j][0],yj=poly[j][1];
+      if((yi>y)!==(yj>y)&&x<(xj-xi)*(y-yi)/(yj-yi)+xi) ins=!ins;
+    }
+    return ins;
+  }
+  nearPath(px,py,path,w){
+    for(let i=0;i<path.length-1;i++){
+      const x1=path[i][0],y1=path[i][1],x2=path[i+1][0],y2=path[i+1][1];
+      const dx=x2-x1,dy=y2-y1,l2=dx*dx+dy*dy;
+      if(l2===0){if(Math.hypot(px-x1,py-y1)<=w)return true;continue;}
+      let t=((px-x1)*dx+(py-y1)*dy)/l2;t=Math.max(0,Math.min(1,t));
+      if(Math.hypot(px-(x1+t*dx),py-(y1+t*dy))<=w)return true;
+    }
+    return false;
+  }
+  compile(zones,rivers,parks,roads,landmarks,re){
+    const r=seededRng(42);
+    for(let y=0;y<this.H;y++) for(let x=0;x<this.W;x++){
+      this.grid[y*this.W+x]={zone:'ground',h:0.5+r()*1.2,layer:'building',lm:null,lmEmoji:null};
+    }
+    for(const z of zones) for(let y=0;y<this.H;y++) for(let x=0;x<this.W;x++){
+      if(this.pip(x,y,z.poly)){const g=this.grid[y*this.W+x];g.zone=z.type;g.h=z.minH+r()*(z.maxH-z.minH);}
+    }
+    for(const p of parks) for(let y=0;y<this.H;y++) for(let x=0;x<this.W;x++){
+      if(this.pip(x,y,p.poly)){const g=this.grid[y*this.W+x];g.zone='park';g.h=0.05;g.layer='ground';}
+    }
+    for(const rv of rivers) for(let y=0;y<this.H;y++) for(let x=0;x<this.W;x++){
+      if(this.nearPath(x,y,rv.path,rv.width)){const g=this.grid[y*this.W+x];g.zone='thames';g.h=-0.15;g.layer='water';}
+    }
+    for(const rd of roads) for(let y=0;y<this.H;y++) for(let x=0;x<this.W;x++){
+      if(this.nearPath(x,y,rd.path,rd.width)){const g=this.grid[y*this.W+x];if(g.layer==='water')continue;g.zone='road';g.h=0.02;g.layer='road';}
+    }
+    for(const lm of landmarks) for(const c of lm.cells){
+      const x=c[0],y=c[1];if(x<0||x>=this.W||y<0||y>=this.H)continue;
+      const g=this.grid[y*this.W+x];g.zone=lm.zone||'westminster';g.h=c[3]!==undefined?c[3]:lm.height;g.layer='landmark';g.lm=lm.name;g.lmEmoji=c[2]||lm.emoji;
+    }
+    return this.grid;
+  }
+}
+
+/* ================================================================
+   LONDON MAP DATA – based on real central London geography
+   Coordinate system: 120x80 grid
+   North = low y, Thames ~y45-55, South Bank = high y
+   ================================================================ */
+function londonData(){
+  /* District polygons based on actual London boundaries */
+  const zones=[
+    // Westminster: Whitehall, Parliament, Buckingham area
+    {type:'westminster',poly:[[15,30],[40,30],[40,48],[15,48]],minH:2,maxH:5},
+    // Chinatown / Soho: Gerrard St, Wardour St area
+    {type:'chinatown',poly:[[42,28],[55,28],[55,40],[42,40]],minH:1,maxH:3},
+    // Covent Garden: theatre district
+    {type:'coventgarden',poly:[[50,22],[65,22],[65,35],[50,35]],minH:1,maxH:3},
+    // City of London: financial district, Bank to Liverpool St
+    {type:'city',poly:[[65,25],[95,25],[95,48],[65,48]],minH:3,maxH:8},
+    // Tower area: Tower of London, Tower Bridge approach
+    {type:'tower',poly:[[95,30],[112,30],[112,52],[95,52]],minH:2,maxH:4},
+    // South Bank: National Theatre, Tate Modern, Borough
+    {type:'southbank',poly:[[30,55],[75,55],[75,70],[30,70]],minH:1,maxH:3},
+  ];
+  /* Thames path: follows the actual river bends through central London */
+  const rivers=[{
+    path:[[0,52],[10,50],[20,49],[30,50],[40,51],[50,52],[60,51],[70,50],[80,49],[90,50],[100,51],[110,52],[120,51]],
+    width:4
+  }];
+  /* Major parks in their real positions */
+  const parks=[
+    {poly:[[2,15],[28,15],[28,32],[2,32]]},      // Hyde Park
+    {poly:[[20,38],[38,38],[38,46],[20,46]]},      // St James's Park
+    {poly:[[15,32],[25,32],[25,38],[15,38]]},      // Green Park
+    {poly:[[35,2],[55,2],[55,16],[35,16]]},         // Regent's Park
+    {poly:[[105,10],[118,10],[118,25],[105,25]]},   // Victoria Park area
+  ];
+  /* Major roads following real street layout */
+  const roads=[
+    {path:[[15,40],[30,40],[45,38],[60,37],[75,38],[90,40],[110,40]],width:1.5}, // Strand/Fleet St
+    {path:[[48,5],[48,20],[47,30],[46,40],[46,50]],width:1.2},  // Regent Street
+    {path:[[30,30],[30,50]],width:1.2},                          // Whitehall
+    {path:[[15,48],[30,49],[45,50],[60,49],[75,48],[90,49],[105,50]],width:1.0}, // Victoria Embankment
+    {path:[[28,22],[40,22],[50,22],[65,22]],width:1.2},          // Oxford Street
+    {path:[[15,33],[25,33],[35,33],[45,33]],width:1.0},          // Piccadilly
+    {path:[[65,30],[75,30],[85,30],[95,30]],width:1.0},          // London Wall
+    {path:[[35,48],[35,56]],width:1.5},  // Westminster Bridge
+    {path:[[55,48],[55,56]],width:1.5},  // Waterloo Bridge
+    {path:[[75,48],[75,56]],width:1.5},  // Blackfriars Bridge
+    {path:[[90,48],[90,56]],width:1.5},  // London Bridge
+    {path:[[105,48],[105,56]],width:1.5}, // Tower Bridge approach
+  ];
+  /* Landmark cells: [x, y, emoji, height] */
+  const landmarks=[
+    {name:'Big Ben',zone:'westminster',emoji:'🕐',height:10,cells:(()=>{
+      const c=[],bx=32,by=44;
+      c.push([bx,by,'🕐',10],[bx+1,by,'🕛',10],[bx,by+1,'⏰',10],[bx+1,by+1,'🔔',10]);
+      return c;
+    })()},
+    {name:'Palace of Westminster',zone:'westminster',emoji:'🏛️',height:5,cells:(()=>{
+      const c=[];for(let dx=0;dx<6;dx++)for(let dy=0;dy<3;dy++)
+        c.push([25+dx,44+dy,(dx+dy)%3===0?'👑':'🏛️',5]);
+      return c;
+    })()},
+    {name:'London Eye',zone:'southbank',emoji:'🎡',height:8,cells:(()=>{
+      const c=[],cx=38,cy=56;
+      for(let a=0;a<12;a++){const ang=(a/12)*Math.PI*2;
+        c.push([Math.round(cx+Math.cos(ang)*2.5),Math.round(cy+Math.sin(ang)*2.5),a%2===0?'🔵':'⚪',8]);}
+      c.push([cx,cy,'🎡',8]);return c;
+    })()},
+    {name:'Tower of London',zone:'tower',emoji:'🏰',height:6,cells:(()=>{
+      const c=[];for(let dx=0;dx<4;dx++)for(let dy=0;dy<4;dy++){
+        const edge=dx===0||dx===3||dy===0||dy===3;
+        c.push([100+dx,38+dy,edge?'🏰':'👑',edge?6:4]);}
+      return c;
+    })()},
+    {name:'Tower Bridge',zone:'tower',emoji:'🌉',height:7,cells:(()=>{
+      const c=[];for(let dy=0;dy<8;dy++){
+        const h=(dy===0||dy===7)?7:(dy===1||dy===6)?6:3;
+        const e=(dy===0||dy===7)?'🗼':(dy===1||dy===6)?'⛓️':'🌉';
+        c.push([106,47+dy,e,h],[107,47+dy,e,h]);}
+      return c;
+    })()},
+    {name:"St Paul's Cathedral",zone:'city',emoji:'⛪',height:7,cells:(()=>{
+      const c=[];for(let dx=0;dx<3;dx++)for(let dy=0;dy<3;dy++)
+        c.push([72+dx,35+dy,(dx===1&&dy===1)?'⛪':'🏛️',(dx===1&&dy===1)?7:4]);
+      return c;
+    })()},
+    {name:'Buckingham Palace',zone:'westminster',emoji:'👑',height:4,cells:(()=>{
+      const c=[];for(let dx=0;dx<5;dx++)for(let dy=0;dy<2;dy++)
+        c.push([18+dx,40+dy,dx===2?'👑':(dx%2===0?'💂':'🏛️'),4]);
+      return c;
+    })()},
+    {name:'The Gherkin',zone:'city',emoji:'🏢',height:9,cells:[
+      [85,33,'💎',9],[85,34,'🏢',9],[86,33,'🏢',9],[86,34,'💎',9]]},
+    {name:'The Shard',zone:'southbank',emoji:'🔺',height:12,cells:[
+      [88,56,'🔺',12],[88,57,'🏢',10],[89,56,'🏢',10],[89,57,'🔺',12]]},
+  ];
+  return{zones,rivers,parks,roads,landmarks};
+}
+
+/* ================================================================
+   SHADER MATERIAL – per-instance atlas UV + night tint + fog
+   ================================================================ */
+function makeShader(tex){
+  return new THREE.ShaderMaterial({
+    uniforms:{atlas:{value:tex},nightMix:{value:0},fogColor:{value:new THREE.Color(0x87CEEB)},fogDensity:{value:0},time:{value:0}},
+    vertexShader:`
+      attribute vec4 atlasUV;
+      attribute vec3 instanceTint;
+      varying vec2 vUv; varying vec3 vTint; varying float vFog;
+      void main(){
+        vUv=vec2(atlasUV.x+uv.x*atlasUV.z, atlasUV.y+uv.y*atlasUV.w);
+        vTint=instanceTint;
+        vec4 mv=modelViewMatrix*instanceMatrix*vec4(position,1.0);
+        vFog=-mv.z;
+        gl_Position=projectionMatrix*mv;
+      }`,
+    fragmentShader:`
+      uniform sampler2D atlas; uniform float nightMix; uniform vec3 fogColor; uniform float fogDensity;
+      varying vec2 vUv; varying vec3 vTint; varying float vFog;
+      void main(){
+        vec4 t=texture2D(atlas,vUv);
+        if(t.a<0.1) discard;
+        vec3 col=mix(t.rgb, t.rgb*vTint, nightMix);
+        if(fogDensity>0.001){float f=fogDensity*vFog;f=exp(-f*f);col=mix(fogColor,col,clamp(f,0.0,1.0));}
+        gl_FragColor=vec4(col,t.a);
+      }`,
+    transparent:true, depthWrite:true, side:THREE.DoubleSide,
+  });
+}
+
+/* ================================================================
+   TILE MOSAIC RENDERER – surface-based emoji tiling
+   Each building: 4 facade walls + 1 roof, each subdivided into
+   individual emoji tile quads. Ground/water/road = flat tile grid.
+   ================================================================ */
+class TileMosaicRenderer {
+  constructor(scene, atlas, shader){
+    this.scene=scene; this.atlas=atlas; this.shader=shader;
+    this.groundMesh=null; this.facadeMesh=null; this.roofMesh=null;
+    this.groundTiles=[]; this.facadeTiles=[]; this.roofTiles=[];
+    this.totalTiles=0;
+  }
+
+  build(grid, W, H, ruleEngine){
+    const ts=CFG.tileSize;
+    const groundT=[], facadeT=[], roofT=[];
+    const r=seededRng(123);
+
+    for(let gy=0;gy<H;gy++) for(let gx=0;gx<W;gx++){
+      const cell=grid[gy*W+gx]; if(!cell) continue;
+      const wx=gx-W/2, wz=gy-H/2; // world position centered
+
+      if(cell.layer==='water'||cell.layer==='road'||cell.layer==='ground'){
+        // Flat ground tile
+        const emoji=ruleEngine.pick(cell.zone,r);
+        groundT.push({x:wx, y:cell.h, z:wz, emoji, zone:cell.zone, nx:0,ny:1,nz:0});
+      } else {
+        // Building or landmark: facade tiles on 4 walls + roof
+        const h=Math.max(1, Math.round(cell.h));
+        const fPerUnit=CFG.facadeTilesPerUnit;
+        const rows=Math.max(1, Math.round(h*fPerUnit));
+        const tileH=h/rows;
+        const emoji=cell.lmEmoji||null;
+        const zone=cell.zone;
+
+        // 4 facades: front(+z), back(-z), left(-x), right(+x)
+        const faces=[
+          {dx:0,dz:0.5, nx:0,nz:1},   // front
+          {dx:0,dz:-0.5,nx:0,nz:-1},   // back
+          {dx:-0.5,dz:0,nx:-1,nz:0},   // left
+          {dx:0.5,dz:0, nx:1,nz:0},    // right
+        ];
+        for(const f of faces){
+          for(let row=0;row<rows;row++){
+            const fy=row*tileH+tileH/2;
+            const e=emoji||ruleEngine.pick(zone,r);
+            facadeT.push({
+              x:wx+f.dx, y:fy, z:wz+f.dz,
+              emoji:e, zone, nx:f.nx, ny:0, nz:f.nz,
+              scaleY:tileH/ts
+            });
+          }
+        }
+        // Roof tile
+        const roofE=emoji||ruleEngine.pick(zone,r);
+        roofT.push({x:wx, y:h, z:wz, emoji:roofE, zone, nx:0,ny:1,nz:0});
+      }
+    }
+
+    this.groundTiles=groundT;
+    this.facadeTiles=facadeT;
+    this.roofTiles=roofT;
+
+    // Build instanced meshes
+    this.groundMesh=this._buildFlatMesh(groundT, ts);
+    this.roofMesh=this._buildFlatMesh(roofT, ts);
+    this.facadeMesh=this._buildFacadeMesh(facadeT, ts);
+    this.totalTiles=groundT.length+facadeT.length+roofT.length;
+
+    this.scene.add(this.groundMesh);
+    this.scene.add(this.roofMesh);
+    this.scene.add(this.facadeMesh);
+  }
+
+  _buildFlatMesh(tiles, ts){
+    const geo=new THREE.PlaneGeometry(ts,ts);
+    geo.rotateX(-Math.PI/2);
+    const count=tiles.length;
+    const mesh=new THREE.InstancedMesh(geo,this.shader,count);
+    mesh.frustumCulled=false;
+    const uvA=new Float32Array(count*4), tintA=new Float32Array(count*3);
+    const m=new THREE.Matrix4();
+    for(let i=0;i<count;i++){
+      const t=tiles[i];
+      const uv=this.atlas.uv(t.emoji);
+      if(!uv){m.makeTranslation(0,-999,0);mesh.setMatrixAt(i,m);continue;}
+      m.makeTranslation(t.x,t.y,t.z);
+      mesh.setMatrixAt(i,m);
+      uvA[i*4]=uv.u;uvA[i*4+1]=uv.v;uvA[i*4+2]=uv.su;uvA[i*4+3]=uv.sv;
+      tintA[i*3]=tintA[i*3+1]=tintA[i*3+2]=1;
+    }
+    geo.setAttribute('atlasUV',new THREE.InstancedBufferAttribute(uvA,4));
+    geo.setAttribute('instanceTint',new THREE.InstancedBufferAttribute(tintA,3));
+    mesh.instanceMatrix.needsUpdate=true;
+    return mesh;
+  }
+
+  _buildFacadeMesh(tiles, ts){
+    const geo=new THREE.PlaneGeometry(ts,ts);
+    const count=tiles.length;
+    const mesh=new THREE.InstancedMesh(geo,this.shader,count);
+    mesh.frustumCulled=false;
+    const uvA=new Float32Array(count*4), tintA=new Float32Array(count*3);
+    const mat=new THREE.Matrix4();
+    const pos=new THREE.Vector3(), quat=new THREE.Quaternion(), scl=new THREE.Vector3();
+
+    for(let i=0;i<count;i++){
+      const t=tiles[i];
+      const uv=this.atlas.uv(t.emoji);
+      if(!uv){mat.makeTranslation(0,-999,0);mesh.setMatrixAt(i,mat);continue;}
+
+      pos.set(t.x, t.y, t.z);
+      // Orient plane to face outward based on normal
+      if(t.nz===1)      quat.setFromEuler(new THREE.Euler(0,0,0));        // front +z
+      else if(t.nz===-1) quat.setFromEuler(new THREE.Euler(0,Math.PI,0));  // back -z
+      else if(t.nx===-1) quat.setFromEuler(new THREE.Euler(0,Math.PI/2,0));// left
+      else               quat.setFromEuler(new THREE.Euler(0,-Math.PI/2,0));// right
+      scl.set(1, t.scaleY||1, 1);
+      mat.compose(pos,quat,scl);
+      mesh.setMatrixAt(i,mat);
+
+      uvA[i*4]=uv.u;uvA[i*4+1]=uv.v;uvA[i*4+2]=uv.su;uvA[i*4+3]=uv.sv;
+      tintA[i*3]=tintA[i*3+1]=tintA[i*3+2]=1;
+    }
+    geo.setAttribute('atlasUV',new THREE.InstancedBufferAttribute(uvA,4));
+    geo.setAttribute('instanceTint',new THREE.InstancedBufferAttribute(tintA,3));
+    mesh.instanceMatrix.needsUpdate=true;
+    return mesh;
+  }
+
+  /* Night tints per zone */
+  updateTints(nightMix){
+    const tints={
+      chinatown:[1,0.3,0.3],city:[1,0.9,0.5],westminster:[1,0.85,0.6],
+      tower:[0.9,0.8,0.6],southbank:[0.8,0.6,1],coventgarden:[1,0.7,0.5],
+      thames:[0.2,0.3,0.7],park:[0.15,0.25,0.15],road:[0.6,0.6,0.5],ground:[0.5,0.45,0.35],
+    };
+    const apply=(mesh,tiles)=>{
+      if(!mesh)return;
+      const a=mesh.geometry.getAttribute('instanceTint');
+      for(let i=0;i<tiles.length;i++){
+        const nt=tints[tiles[i].zone]||[0.5,0.5,0.5];
+        a.array[i*3]=1+(nt[0]-1)*nightMix;
+        a.array[i*3+1]=1+(nt[1]-1)*nightMix;
+        a.array[i*3+2]=1+(nt[2]-1)*nightMix;
+      }
+      a.needsUpdate=true;
+    };
+    apply(this.groundMesh,this.groundTiles);
+    apply(this.facadeMesh,this.facadeTiles);
+    apply(this.roofMesh,this.roofTiles);
+  }
+
+  /* Weather emoji swap on ground tiles */
+  applyWeatherSwap(weather,atlas){
+    this.restoreGround(atlas);
+    if(weather!=='rain'&&weather!=='snow') return;
+    const r2=seededRng(777);
+    const a=this.groundMesh.geometry.getAttribute('atlasUV');
+    for(let i=0;i<this.groundTiles.length;i++){
+      const t=this.groundTiles[i]; let ne=null;
+      if(weather==='rain'&&t.zone==='road'&&r2()<0.2) ne=r2()<0.5?'☔':'🌂';
+      else if(weather==='snow'&&t.zone==='park'&&r2()<0.3) ne=r2()<0.5?'❄️':'⛄';
+      else r2();
+      if(ne){const uv=atlas.uv(ne);if(uv){a.array[i*4]=uv.u;a.array[i*4+1]=uv.v;a.array[i*4+2]=uv.su;a.array[i*4+3]=uv.sv;}}
+    }
+    a.needsUpdate=true;
+  }
+  restoreGround(atlas){
+    const a=this.groundMesh.geometry.getAttribute('atlasUV');
+    for(let i=0;i<this.groundTiles.length;i++){
+      const uv=atlas.uv(this.groundTiles[i].emoji);
+      if(uv){a.array[i*4]=uv.u;a.array[i*4+1]=uv.v;a.array[i*4+2]=uv.su;a.array[i*4+3]=uv.sv;}
+    }
+    a.needsUpdate=true;
+  }
+}
+
+/* ================================================================
+   EMOJI WEATHER SYSTEM – falling emoji tiles, not point particles
+   ================================================================ */
+class EmojiWeatherSystem {
+  constructor(scene, atlas, shader){
+    this.scene=scene; this.atlas=atlas; this.shader=shader;
+    this.meshes={};
+    this.velocities={};
+    this._buildSystem('rain',CFG.maxWeatherEmojis,['🌧️','💧','☔','💦']);
+    this._buildSystem('snow',CFG.maxWeatherEmojis,['❄️','🌨️','⛄','🧊']);
+    this._buildSystem('stars',800,['⭐','🌟','✨','💫']);
+  }
+  _buildSystem(name,count,emojis){
+    const ts=0.6;
+    const geo=new THREE.PlaneGeometry(ts,ts);
+    const mesh=new THREE.InstancedMesh(geo,this.shader,count);
+    mesh.frustumCulled=false; mesh.visible=false;
+    const uvA=new Float32Array(count*4), tintA=new Float32Array(count*3);
+    const mat=new THREE.Matrix4();
+    const vel=new Float32Array(count*3);
+    for(let i=0;i<count;i++){
+      const px=(Math.random()-0.5)*140, py=Math.random()*40+5, pz=(Math.random()-0.5)*100;
+      mat.makeTranslation(px,py,pz); mesh.setMatrixAt(i,mat);
+      const e=emojis[Math.floor(Math.random()*emojis.length)];
+      const uv=this.atlas.uv(e);
+      if(uv){uvA[i*4]=uv.u;uvA[i*4+1]=uv.v;uvA[i*4+2]=uv.su;uvA[i*4+3]=uv.sv;}
+      tintA[i*3]=tintA[i*3+1]=tintA[i*3+2]=1;
+      if(name==='rain'){vel[i*3]=-.03;vel[i*3+1]=-(0.3+Math.random()*0.4);vel[i*3+2]=0;}
+      else if(name==='snow'){vel[i*3]=(Math.random()-.5)*.02;vel[i*3+1]=-(0.05+Math.random()*.08);vel[i*3+2]=(Math.random()-.5)*.02;}
+      else{vel[i*3]=vel[i*3+1]=vel[i*3+2]=0;} // stars don't move
+    }
+    geo.setAttribute('atlasUV',new THREE.InstancedBufferAttribute(uvA,4));
+    geo.setAttribute('instanceTint',new THREE.InstancedBufferAttribute(tintA,3));
+    mesh.instanceMatrix.needsUpdate=true;
+    this.scene.add(mesh);
+    this.meshes[name]=mesh;
+    this.velocities[name]=vel;
+  }
+  setWeather(w,isNight){
+    this.meshes.rain.visible=(w==='rain');
+    this.meshes.snow.visible=(w==='snow');
+    this.meshes.stars.visible=isNight;
+  }
+  update(dt){
+    const time=performance.now()*0.001;
+    this._animate('rain',dt,time);
+    this._animate('snow',dt,time);
+  }
+  _animate(name,dt,time){
+    const mesh=this.meshes[name]; if(!mesh.visible)return;
+    const pos=new THREE.Vector3(), quat=new THREE.Quaternion(), scl=new THREE.Vector3();
+    const mat=new THREE.Matrix4();
+    const vel=this.velocities[name];
+    for(let i=0;i<mesh.count;i++){
+      mesh.getMatrixAt(i,mat); mat.decompose(pos,quat,scl);
+      pos.x+=vel[i*3]; pos.y+=vel[i*3+1]; pos.z+=vel[i*3+2];
+      if(name==='snow'){pos.x+=Math.sin(time+i)*0.005;pos.z+=Math.cos(time+i*0.7)*0.005;}
+      if(pos.y<-1){pos.x=(Math.random()-0.5)*140;pos.y=35+Math.random()*10;pos.z=(Math.random()-0.5)*100;}
+      mat.makeTranslation(pos.x,pos.y,pos.z);
+      mesh.setMatrixAt(i,mat);
+    }
+    mesh.instanceMatrix.needsUpdate=true;
+  }
+}
+
+/* ================================================================
+   ENVIRONMENT MANAGER – day/night, weather, sky, lighting
+   ================================================================ */
+class EnvironmentManager {
+  constructor(scene,renderer,shader){
+    this.scene=scene; this.renderer=renderer; this.shader=shader;
+    this.nightMix=0; this.targetNight=0;
+    this.weather='sunny';
+    this.daySky=new THREE.Color(0x87CEEB);
+    this.nightSky=new THREE.Color(0x0a0a2e);
+    this.currentDaySky=this.daySky.clone();
+    this.sky=this.daySky.clone();
+
+    this.sun=new THREE.DirectionalLight(0xffffff,1);this.sun.position.set(30,50,20);scene.add(this.sun);
+    this.ambient=new THREE.AmbientLight(0xffffff,0.4);scene.add(this.ambient);
+    this.hemi=new THREE.HemisphereLight(0x87CEEB,0x444422,0.3);scene.add(this.hemi);
+
+    this.wCfg={
+      sunny: {fog:0,sun:1,amb:0.4,lc:[1,1,1],sky:new THREE.Color(0x87CEEB)},
+      cloudy:{fog:0.008,sun:0.4,amb:0.3,lc:[.8,.8,.85],sky:new THREE.Color(0x9EA9B0)},
+      rain:  {fog:0.012,sun:0.2,amb:0.2,lc:[.6,.65,.7],sky:new THREE.Color(0x6B7B8D)},
+      fog:   {fog:0.035,sun:0.15,amb:0.2,lc:[.7,.7,.7],sky:new THREE.Color(0xB8BFC6)},
+      snow:  {fog:0.01,sun:0.5,amb:0.35,lc:[.85,.85,1],sky:new THREE.Color(0xC8D0E0)},
+    };
+    this.curFog=0;this.curSun=1;this.curAmb=0.4;
+  }
+  setDayNight(m){this.targetNight=m==='night'?1:0;}
+  setWeather(w){this.weather=w;}
+  update(dt,mosaic){
+    // Night transition
+    if(Math.abs(this.nightMix-this.targetNight)>0.001)
+      this.nightMix+=(this.targetNight-this.nightMix)*dt*0.8;
+    else this.nightMix=this.targetNight;
+    this.shader.uniforms.nightMix.value=this.nightMix;
+
+    // Weather sky
+    const wc=this.wCfg[this.weather]||this.wCfg.sunny;
+    this.currentDaySky.lerp(wc.sky,dt*2);
+    this.sky.lerpColors(this.currentDaySky,this.nightSky,this.nightMix);
+    this.scene.background=this.sky;
+    this.shader.uniforms.fogColor.value.copy(this.sky);
+
+    // Lighting
+    const nf=1-this.nightMix*0.95;
+    this.curFog+=(wc.fog-this.curFog)*dt*2;
+    this.curSun+=(wc.sun-this.curSun)*dt*2;
+    this.curAmb+=(wc.amb-this.curAmb)*dt*2;
+    this.shader.uniforms.fogDensity.value=this.curFog;
+    this.sun.intensity=this.curSun*nf;
+    this.sun.color.setRGB(wc.lc[0],wc.lc[1],wc.lc[2]);
+    this.ambient.intensity=this.curAmb*(1-this.nightMix*0.8);
+    this.hemi.intensity=0.3*(1-this.nightMix*0.7);
+
+    // Tints
+    if(mosaic) mosaic.updateTints(this.nightMix);
+    this.shader.uniforms.time.value+=dt;
+  }
+}
+
+/* ================================================================
+   SCENE MANAGER
+   ================================================================ */
+class SceneManager {
+  constructor(canvas){
+    this.scene=new THREE.Scene();
+    this.scene.background=new THREE.Color(0x87CEEB);
+    this.camera=new THREE.PerspectiveCamera(35,window.innerWidth/window.innerHeight,0.1,500);
+    this.camera.position.set(0,80,80);this.camera.lookAt(0,0,0);
+    this.renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
+    this.renderer.setSize(window.innerWidth,window.innerHeight);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+    this.renderer.toneMapping=THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure=1;
+    this.controls=new OrbitControls(this.camera,canvas);
+    this.controls.enableDamping=true;this.controls.dampingFactor=0.08;
+    this.controls.maxPolarAngle=Math.PI/2.2;this.controls.minDistance=10;this.controls.maxDistance=200;
+    this.controls.target.set(0,0,0);
+    window.addEventListener('resize',()=>{
+      this.camera.aspect=window.innerWidth/window.innerHeight;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(window.innerWidth,window.innerHeight);
+    });
+    // Dark ground base
+    const gnd=new THREE.Mesh(new THREE.PlaneGeometry(200,150).rotateX(-Math.PI/2),new THREE.MeshLambertMaterial({color:0x1a1a1a}));
+    gnd.position.y=-0.5;this.scene.add(gnd);
+  }
+  render(){this.controls.update();this.renderer.render(this.scene,this.camera);}
+}
+
+/* ================================================================
+   APP
+   ================================================================ */
+class App {
+  constructor(){
+    this.bar=document.getElementById('load-bar');
+    this.loading=document.getElementById('loading');
+    this.fpsEl=document.getElementById('fps-counter');
+    this.tileEl=document.getElementById('tile-counter');
+    this.frames=0;this.lastFps=performance.now();
+    this.sm=null;this.mosaic=null;this.env=null;this.weatherSys=null;
+    this.currentWeather='sunny';
+    this.init().catch(e=>{
+      console.error('Init failed:',e);
+      this.loading.querySelector('p').textContent='Error: '+e.message;
+      setTimeout(()=>this.loading.classList.add('hidden'),2000);
+    });
+  }
+  prog(p){this.bar.style.width=p+'%';}
+  delay(ms){return new Promise(r=>setTimeout(r,ms));}
+
+  async init(){
+    this.prog(5);
+    // Scene
+    this.sm=new SceneManager(document.getElementById('canvas'));
+    this.prog(10);await this.delay(16);
+
+    // Atlas
+    const atlas=new EmojiAtlas();
+    const re=new EmojiRuleEngine();
+    atlas.addAll(re.all());
+    atlas.addAll(['⛪','💎','🔺','🗼','⛓️','🥒']);
+    const tex=atlas.build();
+    this.prog(25);await this.delay(16);
+
+    // Map compile
+    const mc=new MapCompiler(CFG.mapW,CFG.mapH);
+    const data=londonData();
+    const grid=mc.compile(data.zones,data.rivers,data.parks,data.roads,data.landmarks,re);
+    this.prog(40);await this.delay(16);
+
+    // Shader + Mosaic
+    const shader=makeShader(tex);
+    this.mosaic=new TileMosaicRenderer(this.sm.scene,atlas,shader);
+    this.mosaic.build(grid,CFG.mapW,CFG.mapH,re);
+    this.prog(75);await this.delay(16);
+
+    // Weather system
+    this.weatherSys=new EmojiWeatherSystem(this.sm.scene,atlas,shader);
+    this.prog(85);await this.delay(16);
+
+    // Environment
+    this.env=new EnvironmentManager(this.sm.scene,this.sm.renderer,shader);
+    this.atlas=atlas; this.shader=shader;
+    this.prog(95);await this.delay(200);
+    this.prog(100);await this.delay(400);
+    this.loading.classList.add('hidden');
+
+    this.tileEl.textContent=this.mosaic.totalTiles.toLocaleString();
+    this.lastTime=performance.now();
+    this.animate();
+  }
+
+  setDayNight(m){
+    this.env.setDayNight(m);
+    this.sm.renderer.toneMappingExposure=m==='night'?0.5:1;
+    document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===m));
+    this.weatherSys.setWeather(this.currentWeather,m==='night');
+  }
+  setWeather(w){
+    this.currentWeather=w;
+    this.env.setWeather(w);
+    this.mosaic.restoreGround(this.atlas);
+    if(w==='rain'||w==='snow') this.mosaic.applyWeatherSwap(w,this.atlas);
+    this.weatherSys.setWeather(w,this.env.targetNight===1);
+    document.querySelectorAll('[data-weather]').forEach(b=>b.classList.toggle('active',b.dataset.weather===w));
+  }
+
+  animate(){
+    requestAnimationFrame(()=>this.animate());
+    const now=performance.now(), dt=Math.min((now-this.lastTime)/1000,0.1);
+    this.lastTime=now;
+    this.env.update(dt,this.mosaic);
+    this.weatherSys.update(dt);
+    this.sm.render();
+    this.frames++;
+    if(now-this.lastFps>=1000){this.fpsEl.textContent=this.frames;this.frames=0;this.lastFps=now;}
+  }
+}
+
+const app=new App();
+window.app=app;
+</script>
+</body>
+</html>
